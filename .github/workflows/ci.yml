@@ -8,12 +8,8 @@ on:
       - "docs/**"
       - "LICENSE"
       - "catalog-info.yaml"
-  pull_request:
-    paths-ignore:
-      - "*.md"
-      - "docs/**"
-      - "LICENSE"
-      - "catalog-info.yaml"
+  # Nessun filtro sui path: il check richiesto deve esistere anche per le PR di sole docs (F-1019).
+  pull_request: {}
   workflow_dispatch:
 
 permissions:
@@ -40,7 +36,7 @@ jobs:
       - name: Install test/runtime dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e . pytest pytest-cov requests
+          python -m pip install -e . pytest pytest-cov requests pyyaml
 
       - name: Smoke setup CLI help
         run: python -m scripts.setup.main --help
@@ -50,7 +46,7 @@ jobs:
 
       - name: Extended lightweight suite
         run: |
-          pytest tests/test_raganything_service_api.py tests/test_raganything_service_security.py tests/test_setup_wizard.py --cov=scripts --cov-report=term --cov-report=json
+          pytest tests/test_raganything_service_api.py tests/test_raganything_service_security.py tests/test_setup_wizard.py tests/test_ci_trigger.py --cov=scripts --cov-report=term --cov-report=json
 
       - name: Extract coverage percentage
         id: cov

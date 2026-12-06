@@ -8,12 +8,8 @@ on:
       - "docs/**"
       - "LICENSE"
       - "catalog-info.yaml"
+  # Nessun filtro sui path: il check richiesto deve esistere anche per le PR di sole docs (F-1019).
   pull_request:
-    paths-ignore:
-      - "*.md"
-      - "docs/**"
-      - "LICENSE"
-      - "catalog-info.yaml"
   workflow_dispatch:
 
 permissions:

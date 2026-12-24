@@ -1,0 +1,51 @@
+From 5f6eda57acd3633ab258675d4ee2e2d9d9174d4f Mon Sep 17 00:00:00 2001
+From: gptprojectmanager <gptprojectmanager@gmail.com>
+Date: Tue, 24 Feb 2026 13:14:09 +0000
+Subject: [PATCH 3/5] feat: add \def macro support to LaTeX expansion
+
+Parse \def\macro{body} and \def\macro#1#2{body} patterns.
+Adds 16 more macros from benchmark paper 1509.02682.
+
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+---
+ raganything/latex_macros.py | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/raganything/latex_macros.py b/raganything/latex_macros.py
+index dd9c87ede624b6a80b4efca3c65fef8406eccaf5..2886e5c6f8ac9e8e5409584932e691c10210f363 100644
+--- a/raganything/latex_macros.py
++++ b/raganything/latex_macros.py
+@@ -37,6 +37,14 @@ _DECLARE_MATH_OP_RE = re.compile(
+     re.MULTILINE,
+ )
+ 
++# \def\macro{body} or \def\macro#1#2{body}
++_DEF_RE = re.compile(
++    r"\\def\s*(\\[a-zA-Z]+)"      # \def\macro
++    r"((?:#\d)*)"                  # optional #1#2... parameter tokens
++    r"\s*\{",                      # opening { of body
++    re.MULTILINE,
++)
++
+ 
+ def _extract_braced_body(tex: str, start: int) -> Optional[str]:
+     """Extract content of a braced group starting at position `start` (the char after '{')."""
+@@ -85,6 +93,18 @@ def extract_macros_from_tex(tex_source: str) -> dict:
+         body = m.group(2)
+         macros[name] = {"nargs": 0, "optarg": None, "body": f"\\operatorname{{{body}}}"}
+ 
++    # \def\macro#1#2{body}
++    for m in _DEF_RE.finditer(preamble):
++        name = m.group(1)
++        if name in macros:
++            continue  # \newcommand takes precedence
++        params = m.group(2)  # e.g. "#1#2" or ""
++        nargs = params.count("#") if params else 0
++        body_start = m.end()
++        body = _extract_braced_body(preamble, body_start)
++        if body is not None:
++            macros[name] = {"nargs": nargs, "optarg": None, "body": body}
++
+     return macros
+ 
+ 

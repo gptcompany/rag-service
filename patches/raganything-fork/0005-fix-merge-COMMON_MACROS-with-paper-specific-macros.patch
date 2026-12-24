@@ -1,0 +1,32 @@
+From 2d5299ee2d7189717a3dfa72392b18d50f574d13 Mon Sep 17 00:00:00 2001
+From: gptprojectmanager <gptprojectmanager@gmail.com>
+Date: Tue, 24 Feb 2026 15:13:31 +0000
+Subject: [PATCH 5/5] fix: merge COMMON_MACROS with paper-specific macros
+
+Always use common macros as base, with paper-specific overrides.
+Ensures PDF-only papers (no .tex source) still get common expansions
+even when output_dir has partial macro data.
+
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+---
+ raganything/processor.py | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/raganything/processor.py b/raganything/processor.py
+index 845449e03862df813d5f7c591b2575a0628c80d3..8fc4309723cae25ade1b599213c5f153ef5b51cc 100644
+--- a/raganything/processor.py
++++ b/raganything/processor.py
+@@ -1502,9 +1502,10 @@ class ProcessorMixin:
+         # Step 2.1: Expand LaTeX macros in equations (if available)
+         from .latex_macros import load_macros, expand_macros, COMMON_MACROS
+ 
+-        macros = load_macros(output_dir) if output_dir else None
+-        if macros is None:
+-            macros = COMMON_MACROS
++        paper_macros = load_macros(output_dir) if output_dir else None
++        macros = dict(COMMON_MACROS)
++        if paper_macros:
++            macros.update(paper_macros)  # paper-specific override common
+         equation_count = 0
+         for item in multimodal_items:
+             if item.get("type") == "equation" and item.get("text"):

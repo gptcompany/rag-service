@@ -338,6 +338,8 @@ Override per-request with `force_parser` in `/process`.
 
 Each processed PDF is hashed (SHA-256) and tracked in `processed_pdfs.json`. Resubmitting the same content with a different `paper_id` is detected and skipped. Use `force_reprocess=true` to bypass.
 
+A job completes with `indexed: true` only if LightRAG's `doc_status` for that document is `processed`. Otherwise the job is `failed`, the error carries `doc_id`, status and cause, and the hash is not recorded. A known hash is skipped only after the same check on its recorded `doc_id`; entries without a `doc_id` (written by older versions) are reprocessed.
+
 ## Storage
 
 Defaults (relative to repo root):

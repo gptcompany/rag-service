@@ -1,0 +1,240 @@
+"""A job may claim ``indexed`` only when LightRAG's doc_status says ``processed``.
+
+The fakes mirror the pinned libraries:
+- lightrag-hku 1.4.9.10: ``ainsert`` swallows indexing errors and records them in
+  doc_status (lightrag.py, ``DocStatus.FAILED`` + ``error_msg``); ``get_by_id``
+  returns the raw dict or None; ``DocStatus`` is a ``str`` enum.
+- raganything: ``process_document_complete`` returns None, takes an optional
+  ``doc_id`` and otherwise uses the content-based one returned by ``parse_document``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+from enum import Enum
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+
+svc = importlib.import_module("scripts.raganything_service")
+
+DOC_ID = "doc-content-based"
+PAPER_ID = "paper:5388"
+
+
+class DocStatus(str, Enum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    PROCESSED = "processed"
+    FAILED = "failed"
+
+
+class FakeDocStatusStorage:
+    def __init__(self):
+        self.records: dict[str, dict] = {}
+
+    async def get_by_id(self, doc_id):
+        return self.records.get(doc_id)
+
+
+class FakeRag:
+    def __init__(self, record, broken_parsers=(), delay=0.0, init_error=None):
+        self.record = record
+        self.broken_parsers = broken_parsers
+        self.delay = delay
+        self.init_error = init_error
+        self.config = SimpleNamespace(parser=None)
+        self.lightrag = None  # created lazily, as in the real library
+        self.doc_status = FakeDocStatusStorage()
+        self.processed: list[str] = []
+
+    async def _ensure_lightrag_initialized(self):
+        if self.init_error:
+            return {"success": False, "error": self.init_error}
+        self.lightrag = SimpleNamespace(doc_status=self.doc_status)
+        return {"success": True}
+
+    async def parse_document(self, file_path, output_dir=None, parse_method=None, display_stats=None):
+        assert self.lightrag is not None, "the parse cache exists only after initialization"
+        if self.config.parser in self.broken_parsers:
+            raise RuntimeError(f"{self.config.parser} broken")
+        (Path(output_dir) / "paper.md").write_text("# parsed")
+        return [{"type": "text", "text": "parsed"}], DOC_ID
+
+    async def process_document_complete(
+        self, file_path, output_dir=None, parse_method=None, display_stats=None, doc_id=None
+    ):
+        init = await self._ensure_lightrag_initialized()
+        if not init["success"]:
+            raise RuntimeError(f"LightRAG initialization failed: {init['error']}")
+        _, content_doc_id = await self.parse_document(file_path, output_dir, parse_method, display_stats)
+        await asyncio.sleep(self.delay)
+        doc_id = doc_id or content_doc_id
+        self.processed.append(doc_id)
+        if self.record is not None:
+            self.doc_status.records[doc_id] = self.record
+
+
+@pytest.fixture
+def run_job(tmp_path, monkeypatch):
+    """Run one job end to end against a fake RAG; the hash store is a real one on disk."""
+    pdf = tmp_path / "paper-5388.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    store = svc.PDFHashStore(str(tmp_path / "kb" / "processed_pdfs.json"))
+    breaker = svc.CircuitBreaker()
+    monkeypatch.setattr(svc, "OUTPUT_BASE", str(tmp_path / "out"))
+    monkeypatch.setattr(svc, "_HOST_PATH_PREFIX", "")
+    monkeypatch.setattr(svc, "circuit_breaker", breaker)
+    monkeypatch.setattr(svc, "get_hash_store", lambda: store)
+    monkeypatch.setattr(svc, "select_parser", lambda _path: "mineru")
+
+    def run(rag, existing=None):
+        monkeypatch.setattr(svc, "get_rag_instance", lambda: rag)
+        pdf_hash = store.get_pdf_hash(str(pdf))
+        if existing is not None:
+            store.hashes[pdf_hash] = existing
+        job = svc.Job(job_id="job1", paper_id=PAPER_ID, pdf_path=str(pdf))
+        svc.AsyncJobQueue(max_workers=1)._process_job(job)
+        return job, store.hashes.get(pdf_hash)
+
+    run.store = store
+    run.breaker = breaker
+    return run
+
+
+def _hash_entry(**extra):
+    return {"paper_id": "paper:old", "output_dir": "/old", "parser": "docling", **extra}
+
+
+# --- Characterization: behaviour that must survive the fix -------------------
+
+
+def test_processed_document_is_indexed_and_marked(run_job):
+    job, entry = run_job(FakeRag({"status": DocStatus.PROCESSED}))
+
+    assert job.status is svc.JobStatus.COMPLETED
+    assert job.result["success"] is True
+    assert job.result["indexed"] is True
+    assert job.result["markdown_length"] == len("# parsed")
+    assert entry["paper_id"] == PAPER_ID
+    assert entry["parser"] == "mineru"
+
+
+def test_broken_parser_falls_back_to_docling(run_job):
+    job, entry = run_job(FakeRag({"status": "processed"}, broken_parsers=("mineru",)))
+
+    assert job.result["parser"] == "docling"
+    assert entry["parser"] == "docling"
+
+
+def test_all_parsers_broken_fails_the_job(run_job):
+    job, entry = run_job(FakeRag({"status": "processed"}, broken_parsers=("mineru", "docling")))
+
+    assert job.status is svc.JobStatus.FAILED
+    assert job.error == "docling broken"
+    assert entry is None
+
+
+def test_initialization_failure_fails_the_job(run_job):
+    job, entry = run_job(FakeRag({"status": "processed"}, init_error="no storage"))
+
+    assert job.status is svc.JobStatus.FAILED
+    assert job.error == "LightRAG initialization failed: no storage"
+    assert entry is None
+
+
+def test_timeout_after_markdown_is_salvaged_but_not_indexed(run_job, monkeypatch):
+    monkeypatch.setattr(svc, "PROCESS_TIMEOUT", 0.2)
+    job, entry = run_job(FakeRag({"status": "processed"}, delay=30))
+
+    assert job.result["salvaged"] is True
+    assert job.result["indexed"] is False
+    assert entry is None
+
+
+def test_known_hash_with_processed_document_is_skipped(run_job):
+    rag = FakeRag({"status": "processed"})
+    rag.doc_status.records["doc-old"] = {"status": DocStatus.PROCESSED}
+    job, _ = run_job(rag, existing=_hash_entry(doc_id="doc-old"))
+
+    assert job.result["skipped"] is True
+    assert job.result["indexed"] is True
+    assert job.result["output_dir"] == "/old"
+    assert rag.processed == []
+
+
+# --- The service must tell the truth -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("record", "status", "cause"),
+    [
+        (
+            {"status": DocStatus.FAILED, "error_msg": "'list' object has no attribute 'size'"},
+            "failed",
+            "'list' object has no attribute 'size'",
+        ),
+        ({"status": "failed", "error_msg": "Worker execution timeout"}, "failed", "Worker execution timeout"),
+        ({"status": DocStatus.PENDING}, "pending", "no error recorded"),
+        ({"status": DocStatus.PROCESSING, "error_msg": ""}, "processing", "no error recorded"),
+        (None, "absent", "no doc_status record"),
+    ],
+)
+def test_unindexed_document_fails_the_job_and_is_not_marked(run_job, capsys, record, status, cause):
+    rag = FakeRag(record)
+    job, entry = run_job(rag)
+
+    assert job.status is svc.JobStatus.FAILED
+    assert job.result is None
+    assert f"status={status}" in job.error
+    assert cause in job.error
+    assert entry is None
+    assert not Path(run_job.store.db_path).exists()
+    assert run_job.breaker.get_status()["recent_failures"] == 1
+    # Indexing failed, not parsing: a second parser would only add a duplicate document.
+    assert len(rag.processed) == 1
+    log = [line for line in capsys.readouterr().out.splitlines() if "ERROR" in line]
+    assert len(log) == 1
+    for expected in (PAPER_ID, DOC_ID, f"status={status}", cause):
+        assert expected in log[0]
+
+
+def test_marked_hash_records_the_verified_document(run_job):
+    _, entry = run_job(FakeRag({"status": "processed"}))
+
+    assert entry["doc_id"] == DOC_ID
+    on_disk = json.loads(Path(run_job.store.db_path).read_text())
+    assert [item["doc_id"] for item in on_disk.values()] == [DOC_ID]
+
+
+@pytest.mark.parametrize(
+    ("existing", "old_record"),
+    [
+        (_hash_entry(doc_id="doc-old"), {"status": "failed", "error_msg": "boom"}),
+        (_hash_entry(doc_id="doc-old"), None),
+        (_hash_entry(), None),  # entries written before doc_id was recorded
+    ],
+    ids=["failed", "absent", "legacy"],
+)
+def test_known_hash_without_processed_document_is_reprocessed(run_job, existing, old_record):
+    rag = FakeRag({"status": "processed"})
+    if old_record is not None:
+        rag.doc_status.records["doc-old"] = old_record
+    job, entry = run_job(rag, existing=existing)
+
+    assert "skipped" not in job.result
+    assert job.result["indexed"] is True
+    assert rag.processed == [DOC_ID]
+    assert entry["doc_id"] == DOC_ID
+
+
+def test_known_hash_still_failing_never_claims_indexed(run_job):
+    job, _ = run_job(FakeRag({"status": "failed", "error_msg": "boom"}), existing=_hash_entry())
+
+    assert job.status is svc.JobStatus.FAILED
+    assert job.result is None
+    assert "boom" in job.error

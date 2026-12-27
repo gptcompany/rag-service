@@ -340,6 +340,12 @@ Each processed PDF is hashed (SHA-256) and tracked in `processed_pdfs.json`. Res
 
 A job completes with `indexed: true` only if the four LightRAG index stores confirm their save and `doc_status` for that document is `processed`; jobs write the index one at a time, and waiting for it is not charged to a job's time budget. Otherwise the job is `failed`, the error carries `doc_id`, status and cause, and the hash is not recorded (a timeout during indexing with markdown already written still completes, with `indexed: false`). A known hash is skipped only after the same check on its recorded `doc_id`; entries without a `doc_id` (written by older versions) are reprocessed.
 
+Known limits (`lightrag-hku==1.4.9.10`):
+
+- After a `doc_status` save error in the logs, the graph weights are not reliable until the index has been rechecked or rebuilt. LightRAG retries older pending or failed documents together with the current one and does not wait for the others when one raises; one persistent `doc_status` fault (disk full, permissions) is enough, and the next job can then write while that batch is still writing.
+- Waiting for the index has no deadline. If the running write never ends, its job ends on timeout and every later job stays `processing`: the log shows its `Processing` and `Trying parser` lines and nothing after. Restart the service.
+- A job whose budget is already spent when it gets the index still starts the write: it answers `indexed: false` (or a timeout error) and the write completes holding the index.
+
 ## Storage
 
 Defaults (relative to repo root):

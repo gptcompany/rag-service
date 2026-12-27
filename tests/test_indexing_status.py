@@ -11,8 +11,11 @@ The fakes mirror the pinned libraries:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import json
+import threading
+import time
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
@@ -184,7 +187,8 @@ def test_known_hash_with_processed_document_is_skipped(run_job):
         (None, "absent", "no doc_status record"),
     ],
 )
-def test_unindexed_document_fails_the_job_and_is_not_marked(run_job, capsys, record, status, cause):
+def test_unindexed_document_fails_the_job_and_is_not_marked(run_job, capsys, monkeypatch, record, status, cause):
+    monkeypatch.setattr(svc, "PROCESS_TIMEOUT", 0.5)  # a status that never settles is waited for this long
     rag = FakeRag(record)
     job, entry = run_job(rag)
 
@@ -192,6 +196,7 @@ def test_unindexed_document_fails_the_job_and_is_not_marked(run_job, capsys, rec
     assert job.result is None
     assert f"status={status}" in job.error
     assert cause in job.error
+    assert ("job budget" in job.error) == (status in ("pending", "processing"))  # waited for, and said so
     assert entry is None
     assert not Path(run_job.store.db_path).exists()
     assert run_job.breaker.get_status()["recent_failures"] == 1
@@ -238,3 +243,123 @@ def test_known_hash_still_failing_never_claims_indexed(run_job):
     assert job.status is svc.JobStatus.FAILED
     assert job.result is None
     assert "boom" in job.error
+
+
+# --- Shared pipeline and job budget ------------------------------------------
+
+
+def _wait_until(condition):
+    give_up = time.monotonic() + 5  # bounds a broken run of this test, never the service
+    while not condition() and time.monotonic() < give_up:
+        time.sleep(0.01)
+    return condition()
+
+
+class PipelineRag(FakeRag):
+    """lightrag-hku 1.4.9.10: a busy pipeline answers at once and finishes the document later."""
+
+    def __init__(self):
+        super().__init__({"status": "processed"})
+        self.busy, self.inits, self.indexing, self.queued = False, 0, [], []
+        self.held, self.blocked, self.release = set(), set(), threading.Event()
+        self.doc_status.get_by_id = self._get_status
+
+    async def _hang_while(self, key, keys):
+        while key in keys and not self.release.is_set():
+            await asyncio.sleep(0.01)
+
+    async def _get_status(self, doc_id):
+        if doc_id == "doc-old" or doc_id in self.indexing:  # an old entry, or a read after indexing
+            await self._hang_while(doc_id, self.blocked)
+        return self.doc_status.records.get(doc_id)
+
+    async def _ensure_lightrag_initialized(self):
+        self.inits += 1
+        await self._hang_while("init", self.blocked)
+        return await super()._ensure_lightrag_initialized()
+
+    async def parse_document(self, file_path, output_dir=None, **_kwargs):
+        (Path(output_dir) / "paper.md").write_text("# parsed")
+        return [], f"doc-{Path(file_path).stem}"
+
+    async def process_document_complete(self, file_path, doc_id=None, **_kwargs):
+        records = self.doc_status.records
+        if self.busy:
+            records.setdefault(doc_id, {"status": "pending"})  # a known id keeps its record
+            self.queued.append(doc_id)
+            return
+        self.busy = True
+        try:
+            records[doc_id] = {"status": "processing"}
+            self.indexing.append(doc_id)
+            await self._hang_while(doc_id, self.held)
+            for done in [doc_id, *self.queued]:
+                records[done] = {"status": "processed"}
+        finally:
+            self.busy = False
+
+
+@pytest.fixture
+def pipeline(run_job, tmp_path, monkeypatch):
+    """A real two-worker job queue over PipelineRag."""
+    rag, queue = PipelineRag(), svc.AsyncJobQueue(max_workers=2)
+    monkeypatch.setattr(svc, "get_rag_instance", lambda: rag)
+
+    def submit(name):
+        (tmp_path / f"{name}.pdf").write_bytes(name.encode())
+        return queue.submit_job(name, str(tmp_path / f"{name}.pdf"))
+
+    def finished(job):
+        return _wait_until(lambda: job in queue.job_history)
+
+    yield SimpleNamespace(rag=rag, submit=submit, finished=finished, store=run_job.store)
+    rag.release.set()
+    queue.executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("earlier", [None, {"status": "failed", "error_msg": "old"}], ids=["new", "stale-failure"])
+def test_concurrent_job_waits_for_the_busy_pipeline(pipeline, earlier):
+    rag = pipeline.rag
+    if earlier:
+        rag.doc_status.records["doc-b"] = earlier
+    rag.held.add("doc-a")
+    a = pipeline.submit("a")
+    assert _wait_until(lambda: "doc-a" in rag.indexing)
+    b = pipeline.submit("b")
+    assert _wait_until(lambda: "doc-b" in rag.queued)  # no lock keeps b away while a is indexing
+    time.sleep(0.2)  # b has its early answer; its verdict is still to come
+    rag.held.clear()
+
+    assert pipeline.finished(a) and pipeline.finished(b)
+    assert [a.status, b.status] == [svc.JobStatus.COMPLETED] * 2
+    assert b.result["indexed"] is True
+
+
+def test_initialization_lock_serializes_and_is_freed_by_a_timeout(pipeline, monkeypatch):
+    rag = pipeline.rag
+    rag.blocked.add("init")
+    monkeypatch.setattr(svc, "PROCESS_TIMEOUT", 0.5)
+    a = pipeline.submit("a")
+    assert _wait_until(lambda: rag.inits == 1)
+    monkeypatch.setattr(svc, "PROCESS_TIMEOUT", 30)
+    b = pipeline.submit("b")
+    time.sleep(0.2)
+    assert rag.inits == 1  # b waits for the shared initialization instead of starting another
+
+    assert pipeline.finished(a) and "Processing timeout" in a.error
+    assert _wait_until(lambda: rag.inits == 2)  # a's timeout released the lock
+    rag.blocked.clear()
+    assert pipeline.finished(b) and b.status is svc.JobStatus.COMPLETED
+
+
+@pytest.mark.parametrize(("blocked", "reason"), [("doc-old", "Processing timeout"), ("doc-a", "job budget")])
+def test_blocked_doc_status_read_does_not_stop_the_job(pipeline, monkeypatch, blocked, reason):
+    if blocked == "doc-old":
+        pipeline.store.hashes[hashlib.sha256(b"a").hexdigest()] = _hash_entry(doc_id="doc-old")
+    pipeline.rag.blocked.add(blocked)
+    monkeypatch.setattr(svc, "PROCESS_TIMEOUT", 0.3)
+    job = pipeline.submit("a")
+
+    assert pipeline.finished(job)
+    assert job.status is svc.JobStatus.FAILED and reason in job.error
+    assert all(entry["paper_id"] != "a" for entry in pipeline.store.hashes.values())

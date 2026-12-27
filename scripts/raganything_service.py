@@ -904,19 +904,48 @@ class _PinnedPoolManager(PoolManager):
         return super().connection_from_host(self.pinned_ip, port, scheme, pool_kwargs)
 
 
-async def _read_doc_status(rag, doc_id: Optional[str]) -> tuple[str, str]:
-    """Return (status, cause) of a document as recorded by LightRAG."""
+async def _read_doc_status(rag, doc_id: Optional[str]) -> tuple[str, str, Optional[dict]]:
+    """Return (status, cause, run) of a document as recorded by LightRAG."""
     if not doc_id:
-        return "unknown", "no doc_id recorded"
+        return "unknown", "no doc_id recorded", None
     record = await rag.lightrag.doc_status.get_by_id(doc_id)
     if not record:
-        return "absent", "no doc_status record"
+        return "absent", "no doc_status record", None
     status = record.get("status")
-    return str(getattr(status, "value", status)), record.get("error_msg") or "no error recorded"
+    cause = record.get("error_msg") or "no error recorded"
+    # metadata holds the times of the pipeline run; updated_at also moves on RAGAnything's own writes
+    return str(getattr(status, "value", status)), cause, record.get("metadata")
 
 
-async def _index_document(rag, pdf_path: str, output_dir: str) -> str:
-    """Parse and index a PDF; return the doc_id under which LightRAG records its status.
+async def _await_terminal_status(rag, doc_id: str, before: tuple, deadline: float) -> tuple[str, str]:
+    """Reread doc_status until LightRAG settles the document or the job budget ends.
+
+    A busy pipeline answers at once and indexes later. A failure identical to the
+    one read before this run belongs to an earlier run: it is not a verdict yet.
+    """
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    status, cause, waiting = "unknown", "no doc_status read", False
+    try:
+        while True:
+            seen = await asyncio.wait_for(_read_doc_status(rag, doc_id), deadline - loop.time())
+            status, cause, _ = seen
+            if status in ("processed", "absent") or (status == "failed" and seen != before):
+                if waiting:
+                    print(f"[JobQueue] doc_id={doc_id} status={status} after {loop.time() - started:.1f}s")
+                return status, cause
+            if not waiting:
+                print(f"[JobQueue] Waiting for LightRAG: doc_id={doc_id} status={status}")
+                waiting = True
+            # No chosen interval: back off by the time already waited, at most half
+            # of what is left so that the budget is never slept through
+            await asyncio.sleep(min(loop.time() - started, (deadline - loop.time()) / 2))
+    except asyncio.TimeoutError:
+        return status, f"{cause}; job budget spent without a terminal status"
+
+
+async def _index_document(rag, pdf_path: str, output_dir: str) -> tuple[str, tuple]:
+    """Parse and index a PDF; return its doc_id and the doc_status read before indexing.
 
     process_document_complete does not return the doc_id, and file names are not
     unique in doc_status. Parsing first yields the id; the second parse inside
@@ -925,10 +954,11 @@ async def _index_document(rag, pdf_path: str, output_dir: str) -> str:
     _, doc_id = await rag.parse_document(
         file_path=pdf_path, output_dir=output_dir, parse_method="auto", display_stats=False
     )
+    before = await _read_doc_status(rag, doc_id)
     await rag.process_document_complete(
         file_path=pdf_path, output_dir=output_dir, parse_method="auto", doc_id=doc_id
     )
-    return doc_id
+    return doc_id, before
 
 
 class AsyncJobQueue:
@@ -941,6 +971,7 @@ class AsyncJobQueue:
         self.executor = ThreadPoolExecutor(max_workers=max_workers)
         self.max_workers = max_workers
         self._active_count = 0
+        self.init_lock = asyncio.Lock()
 
     def submit_job(
         self,
@@ -1056,8 +1087,21 @@ class AsyncJobQueue:
             if job.webhook_url:
                 self._call_webhook(job)
 
+    async def _initialize_rag(self, rag):
+        """Lock the shared initialization only, never a document; cancellation frees the lock."""
+        async with self.init_lock:
+            init = await rag._ensure_lightrag_initialized()
+        if not init.get("success"):
+            raise RuntimeError(f"LightRAG initialization failed: {init.get('error', 'unknown')}")
+
     async def _do_process(self, job: Job) -> dict:
         """Actual document processing with smart parser selection."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + PROCESS_TIMEOUT
+
+        def in_budget(awaitable):
+            return asyncio.wait_for(awaitable, deadline - loop.time())
+
         try:
             # Calculate PDF hash for deduplication
             hash_store = get_hash_store()
@@ -1065,16 +1109,14 @@ class AsyncJobQueue:
 
             # doc_status and the parse cache exist only after initialization
             rag = get_rag_instance()
-            init = await rag._ensure_lightrag_initialized()
-            if not init.get("success"):
-                raise RuntimeError(f"LightRAG initialization failed: {init.get('error', 'unknown')}")
+            await in_budget(self._initialize_rag(rag))
 
             # Check if already processed (by hash) - skip if force_reprocess
             if not job.force_reprocess:
                 existing = hash_store.get_existing(pdf_hash)
                 if existing:
                     # The hash only proves a past run: LightRAG says whether it was indexed
-                    doc_status, cause = await _read_doc_status(rag, existing.get("doc_id"))
+                    doc_status, cause, _ = await in_budget(_read_doc_status(rag, existing.get("doc_id")))
                     if doc_status == "processed":
                         print(f"[JobQueue] SKIP (hash match): {job.paper_id} - same as {existing['paper_id']}")
                         output_dir_container = existing["output_dir"]
@@ -1129,11 +1171,10 @@ class AsyncJobQueue:
                     selected_parser = parser
                     rag.config.parser = parser
                     print(f"[JobQueue] Trying parser: {parser} for {job.paper_id}")
+                    if parser != parsers_to_try[0]:
+                        deadline = loop.time() + PROCESS_TIMEOUT  # a fallback parser has its own budget
 
-                    doc_id = await asyncio.wait_for(
-                        _index_document(rag, job.pdf_path, output_dir),
-                        timeout=PROCESS_TIMEOUT,
-                    )
+                    doc_id, before = await in_budget(_index_document(rag, job.pdf_path, output_dir))
                     break  # Success, exit loop
                 except Exception as e:
                     last_error = e
@@ -1145,7 +1186,7 @@ class AsyncJobQueue:
                 raise last_error
 
             # LightRAG swallows indexing errors: they are visible only in doc_status
-            doc_status, cause = await _read_doc_status(rag, doc_id)
+            doc_status, cause = await _await_terminal_status(rag, doc_id, before, deadline)
             if doc_status != "processed":
                 error = f"Document not indexed: doc_id={doc_id} status={doc_status} cause={cause}"
                 print(f"[JobQueue] ERROR {job.job_id} {job.paper_id}: {error}")

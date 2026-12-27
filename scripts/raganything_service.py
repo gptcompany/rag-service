@@ -620,13 +620,16 @@ class PDFHashStore:
         with self.lock:
             return self.hashes.get(pdf_hash)
 
-    def mark_processed(self, pdf_hash: str, paper_id: str, output_dir: str, parser_used: str):
-        """Mark PDF as processed with metadata."""
+    def mark_processed(
+        self, pdf_hash: str, paper_id: str, output_dir: str, parser_used: str, doc_id: Optional[str] = None
+    ):
+        """Mark PDF as processed; without doc_id the entry cannot be verified in LightRAG."""
         with self.lock:
             self.hashes[pdf_hash] = {
                 "paper_id": paper_id,
                 "output_dir": output_dir,
                 "parser": parser_used,
+                "doc_id": doc_id,
                 "processed_at": datetime.now().isoformat(),
             }
             self._save()
@@ -901,6 +904,37 @@ class _PinnedPoolManager(PoolManager):
         return super().connection_from_host(self.pinned_ip, port, scheme, pool_kwargs)
 
 
+async def _read_doc_status(rag, doc_id: Optional[str]) -> tuple[str, str]:
+    """Return (status, cause) of a document as recorded by LightRAG."""
+    if not doc_id:
+        return "unknown", "no doc_id recorded"
+    record = await rag.lightrag.doc_status.get_by_id(doc_id)
+    if not record:
+        return "absent", "no doc_status record"
+    status = record.get("status")
+    return str(getattr(status, "value", status)), record.get("error_msg") or "no error recorded"
+
+
+INDEX_STORES = ("entities_vdb", "relationships_vdb", "chunks_vdb", "chunk_entity_relation_graph")
+
+
+async def _write_index(rag, content_list: list, pdf_path: str, doc_id: str) -> tuple[str, str]:
+    """Index parsed content, have the four index stores confirm their save, then read doc_status.
+
+    LightRAG records ``processed`` before saving and drops a False from the save,
+    so the stores are asked again. One writer at a time: the caller holds the lock.
+    """
+    await rag.insert_content_list(content_list, file_path=pdf_path, doc_id=doc_id)
+    results = await asyncio.gather(
+        *(getattr(rag.lightrag, name).index_done_callback() for name in INDEX_STORES), return_exceptions=True
+    )
+    unsaved = ", ".join(f"{name}={result!r}" for name, result in zip(INDEX_STORES, results) if result is not True)
+    if unsaved:
+        print(f"[JobQueue] Index not saved: doc_id={doc_id} {unsaved}")  # seen even if the job gave up
+        return "unsaved", unsaved
+    return await _read_doc_status(rag, doc_id)
+
+
 class AsyncJobQueue:
     """Async job queue with background processing."""
 
@@ -911,6 +945,9 @@ class AsyncJobQueue:
         self.executor = ThreadPoolExecutor(max_workers=max_workers)
         self.max_workers = max_workers
         self._active_count = 0
+        self.init_lock = asyncio.Lock()
+        self.index_lock = asyncio.Lock()  # one writer of the index at a time
+        self.writer: Optional[asyncio.Task] = None
 
     def submit_job(
         self,
@@ -1026,29 +1063,71 @@ class AsyncJobQueue:
             if job.webhook_url:
                 self._call_webhook(job)
 
+    async def _initialize_rag(self, rag):
+        """Lock the shared initialization only, never a document; cancellation frees the lock."""
+        async with self.init_lock:
+            init = await rag._ensure_lightrag_initialized()
+        if not init.get("success"):
+            raise RuntimeError(f"LightRAG initialization failed: {init.get('error', 'unknown')}")
+
+    def _release_index(self, writer: asyncio.Task):
+        """Free the index when its writes are over, also if no job is waiting for them any more."""
+        self.index_lock.release()
+        if not writer.cancelled() and writer.exception():
+            print(f"[JobQueue] Index writer failed: {writer.exception()!r}")
+
     async def _do_process(self, job: Job) -> dict:
         """Actual document processing with smart parser selection."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + PROCESS_TIMEOUT
+
+        def in_budget(awaitable):
+            return asyncio.wait_for(awaitable, deadline - loop.time())
+
+        async def lock_index():
+            nonlocal deadline
+            since = loop.time()
+            await self.index_lock.acquire()
+            deadline += loop.time() - since  # the budget is frozen while another job holds the index
+
         try:
             # Calculate PDF hash for deduplication
             hash_store = get_hash_store()
             pdf_hash = hash_store.get_pdf_hash(job.pdf_path)
 
+            # doc_status and the parse cache exist only after initialization
+            rag = get_rag_instance()
+            await in_budget(self._initialize_rag(rag))
+
             # Check if already processed (by hash) - skip if force_reprocess
             if not job.force_reprocess:
                 existing = hash_store.get_existing(pdf_hash)
                 if existing:
-                    print(f"[JobQueue] SKIP (hash match): {job.paper_id} - same as {existing['paper_id']}")
-                    output_dir_container = existing["output_dir"]
-                    if _HOST_PATH_PREFIX and not output_dir_container.startswith(_CONTAINER_PATH_PREFIX):
-                        output_dir_container = existing["output_dir"].replace(_HOST_PATH_PREFIX, _CONTAINER_PATH_PREFIX)
-                    return {
-                        "success": True,
-                        "indexed": True,
-                        "output_dir": output_dir_container,
-                        "skipped": True,
-                        "reason": f"Already processed as {existing['paper_id']}",
-                        "parser": existing.get("parser", "unknown"),
-                    }
+                    # The hash only proves a past run: LightRAG says whether it was indexed
+                    await lock_index()  # "processed" proves nothing while a writer is at work
+                    try:
+                        doc_status, cause = await in_budget(_read_doc_status(rag, existing.get("doc_id")))
+                    finally:
+                        self.index_lock.release()
+                    if doc_status == "processed":
+                        print(f"[JobQueue] SKIP (hash match): {job.paper_id} - same as {existing['paper_id']}")
+                        output_dir_container = existing["output_dir"]
+                        if _HOST_PATH_PREFIX and not output_dir_container.startswith(_CONTAINER_PATH_PREFIX):
+                            output_dir_container = existing["output_dir"].replace(
+                                _HOST_PATH_PREFIX, _CONTAINER_PATH_PREFIX
+                            )
+                        return {
+                            "success": True,
+                            "indexed": True,
+                            "output_dir": output_dir_container,
+                            "skipped": True,
+                            "reason": f"Already processed as {existing['paper_id']}",
+                            "parser": existing.get("parser", "unknown"),
+                        }
+                    print(
+                        f"[JobQueue] Hash match not trusted, reprocessing {job.paper_id}: "
+                        f"doc_id={existing.get('doc_id')} status={doc_status} cause={cause}"
+                    )
 
             # Select parser (forced or auto-detected)
             if job.force_parser:
@@ -1056,8 +1135,6 @@ class AsyncJobQueue:
                 print(f"[JobQueue] Forced parser: {selected_parser} for {job.paper_id}")
             else:
                 selected_parser = select_parser(job.pdf_path)
-
-            rag = get_rag_instance()
 
             # Create output directory
             safe_id = re.sub(r"[^a-zA-Z0-9._-]", "_", job.paper_id.replace("arxiv:", ""))
@@ -1086,14 +1163,14 @@ class AsyncJobQueue:
                     selected_parser = parser
                     rag.config.parser = parser
                     print(f"[JobQueue] Trying parser: {parser} for {job.paper_id}")
+                    if parser != parsers_to_try[0]:
+                        deadline = loop.time() + PROCESS_TIMEOUT  # a fallback parser has its own budget
 
-                    await asyncio.wait_for(
-                        rag.process_document_complete(
-                            file_path=job.pdf_path,
-                            output_dir=output_dir,
-                            parse_method="auto",
-                        ),
-                        timeout=PROCESS_TIMEOUT,
+                    # Parsed outside the lock; the list is kept so that nothing is parsed again under it
+                    content_list, doc_id = await in_budget(
+                        rag.parse_document(
+                            file_path=job.pdf_path, output_dir=output_dir, parse_method="auto", display_stats=False
+                        )
                     )
                     break  # Success, exit loop
                 except Exception as e:
@@ -1104,6 +1181,17 @@ class AsyncJobQueue:
             else:
                 # All parsers failed
                 raise last_error
+
+            # LightRAG swallows indexing and save errors: the saves and doc_status tell.
+            # The writer is shielded: a job that expires leaves it to finish, holding the lock.
+            await lock_index()
+            self.writer = asyncio.create_task(_write_index(rag, content_list, job.pdf_path, doc_id))
+            self.writer.add_done_callback(self._release_index)
+            doc_status, cause = await in_budget(asyncio.shield(self.writer))
+            if doc_status != "processed":
+                error = f"Document not indexed: doc_id={doc_id} status={doc_status} cause={cause}"
+                print(f"[JobQueue] ERROR {job.job_id} {job.paper_id}: {error}")
+                return {"success": False, "error": error}
 
             # Find generated markdown
             md_files = list(Path(output_dir).rglob("*.md"))
@@ -1116,7 +1204,7 @@ class AsyncJobQueue:
                 output_dir_container = output_dir
 
             # Mark as processed with hash
-            hash_store.mark_processed(pdf_hash, job.paper_id, output_dir, selected_parser)
+            hash_store.mark_processed(pdf_hash, job.paper_id, output_dir, selected_parser, doc_id)
             print(f"[JobQueue] Marked processed: {job.paper_id} (hash: {pdf_hash[:12]}...)")
 
             return {

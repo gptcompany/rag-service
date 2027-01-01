@@ -1,0 +1,31 @@
+From 3fb0b48f9810e294dff3d07351315efe64b9d9b1 Mon Sep 17 00:00:00 2001
+From: gptprojectmanager <gptprojectmanager@gmail.com>
+Date: Tue, 24 Feb 2026 14:54:25 +0000
+Subject: [PATCH 4/5] feat: parse .sty files for macro definitions in arXiv
+ tarballs
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Extract macros from .sty files in addition to .tex files.
+Paper 2406.04036: 0→73 macros, 18→74 formulas expanded (16%→64%).
+Overall: 756→812 formulas expanded across 23 Lopes papers (+7.4%).
+
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+---
+ raganything/latex_macros.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/raganything/latex_macros.py b/raganything/latex_macros.py
+index 2886e5c6f8ac9e8e5409584932e691c10210f363..d7db00a0dee8b98585faed30a38572d6c188381c 100644
+--- a/raganything/latex_macros.py
++++ b/raganything/latex_macros.py
+@@ -279,7 +279,7 @@ def download_arxiv_source(arxiv_id: str, timeout: int = 30) -> Optional[str]:
+     try:
+         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+             for member in tar.getmembers():
+-                if member.name.endswith(".tex") and member.isfile():
++                if (member.name.endswith(".tex") or member.name.endswith(".sty")) and member.isfile():
+                     f = tar.extractfile(member)
+                     if f:
+                         tex_contents.append(f.read().decode("utf-8", errors="replace"))

@@ -1,0 +1,89 @@
+diff --git a/examples/insert_content_list_example.py b/examples/insert_content_list_example.py
+index 0fc5a122e0ab768a49c6f99bd17f2d392794758f..8ab085143c3bd1bbe2d316f1aadff04ac694cd8e 100644
+--- a/examples/insert_content_list_example.py
++++ b/examples/insert_content_list_example.py
+@@ -26,12 +26,6 @@ from lightrag.llm.openai import openai_complete_if_cache, openai_embed
+ from lightrag.utils import EmbeddingFunc, logger, set_verbose_debug
+ from raganything import RAGAnything, RAGAnythingConfig
+ 
+-# Use SOPS-encrypted secrets
+-sys.path.insert(0, "/media/sam/1TB/claude-hooks-shared/scripts")
+-from secrets_loader import load_secrets
+-
+-load_secrets()
+-
+ 
+ def configure_logging():
+     """Configure logging for the application"""
+diff --git a/examples/lmstudio_integration_example.py b/examples/lmstudio_integration_example.py
+index 4f4a265361d18aab2fc54e7ee07f63c2d95add78..e7e8d7d3ffa4d3def9d3ed07e583e53f74456962 100644
+--- a/examples/lmstudio_integration_example.py
++++ b/examples/lmstudio_integration_example.py
+@@ -26,14 +26,8 @@ import sys
+ import uuid
+ import asyncio
+ from typing import List, Dict, Optional
+-# Use SOPS-encrypted secrets
+-sys.path.insert(0, "/media/sam/1TB/claude-hooks-shared/scripts")
+-from secrets_loader import load_secrets
+ from openai import AsyncOpenAI
+ 
+-# Load environment variables
+-load_secrets()
+-
+ # RAG-Anything imports
+ from raganything import RAGAnything, RAGAnythingConfig
+ from lightrag.utils import EmbeddingFunc
+diff --git a/examples/raganything_example.py b/examples/raganything_example.py
+index 029bdb8559b0a81241beb2e45d8fcaf17b5b169e..3b42d6a4e2499c5cfc6003bb74c27c5dba50c4c7 100644
+--- a/examples/raganything_example.py
++++ b/examples/raganything_example.py
+@@ -25,12 +25,6 @@ from lightrag.llm.openai import openai_complete_if_cache, openai_embed
+ from lightrag.utils import EmbeddingFunc, logger, set_verbose_debug
+ from raganything import RAGAnything, RAGAnythingConfig
+ 
+-# Use SOPS-encrypted secrets
+-sys.path.insert(0, "/media/sam/1TB/claude-hooks-shared/scripts")
+-from secrets_loader import load_secrets
+-
+-load_secrets()
+-
+ 
+ def configure_logging():
+     """Configure logging for the application"""
+diff --git a/raganything/parser.py b/raganything/parser.py
+index 14e9919f82361635473595b0b44b7d799857b7cf..13630b8d776fbbb907d09f4fb8b3065b48743037 100644
+--- a/raganything/parser.py
++++ b/raganything/parser.py
+@@ -1426,7 +1426,7 @@ class DoclingParser(Parser):
+             "--to",
+             "json",
+             "--to",
+-            "md",
++            "md", "--enrich-formula",
+             str(input_path),
+         ]
+ 
+diff --git a/raganything/raganything.py b/raganything/raganything.py
+index e568c0944b7e21d83c494819f9bf137af6fae8be..9ca997ed4196165cf928760f50ceeae156d03a83 100644
+--- a/raganything/raganything.py
++++ b/raganything/raganything.py
+@@ -14,18 +14,10 @@ import asyncio
+ import atexit
+ from dataclasses import dataclass, field
+ from pathlib import Path
+-# Use SOPS-encrypted secrets
+-sys.path.insert(0, "/media/sam/1TB/claude-hooks-shared/scripts")
+-from secrets_loader import load_secrets
+ 
+ # Add project root directory to Python path
+ sys.path.insert(0, str(Path(__file__).parent.parent))
+ 
+-# Load environment variables from .env file BEFORE importing LightRAG
+-# This is critical for TIKTOKEN_CACHE_DIR to work properly in offline environments
+-# The OS environment variables take precedence over the .env file
+-load_secrets()
+-
+ from lightrag import LightRAG
+ from lightrag.utils import logger
+ 
